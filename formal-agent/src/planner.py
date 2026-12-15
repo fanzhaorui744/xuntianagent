@@ -1,8 +1,4 @@
-"""Deterministic planner: per-night plan skeleton and drop heuristics.
-
-The LLM layer (not in v1-deterministic) will write keep_regions/drop_tiles.
-Everything here is the fallback when the model is absent or fails (C5).
-"""
+"""Deterministic planner: per-night context summary and drop heuristics."""
 
 from __future__ import annotations
 
@@ -31,7 +27,7 @@ class Planner:
         return drops
 
     def night_context(self, snapshot: dict[str, Any]) -> dict[str, Any]:
-        """What the LLM planner (§6.1) will consume at night start."""
+        """Compact per-night summary passed to the LLM planner."""
         return {
             "night": str(snapshot.get("cursor", {}).get("night_id", "")),
             "regions_done": snapshot.get("progress", {}).get("flexible_completed_by_region", {}),

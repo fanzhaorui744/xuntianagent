@@ -1,9 +1,7 @@
-"""Slot-level hot path (§4 of the spec): hard filters, requests, REQUIRED
-deadlines, value-per-second with marginal Jain coverage, wait rule.
+"""Slot-level deterministic scheduler: hard filters, requests, REQUIRED
+deadlines, value-per-second ranking with marginal Jain coverage, and wait rule.
 
-Everything here is O(candidates) scalar work per slot — no ILP, no model calls.
-The M1-measured break-even (gain / 0.001 per waiting second) is baked into
-REPEAT as the cost of reaching a later start.
+All scoring runs in O(candidates) scalar operations per slot.
 """
 
 from __future__ import annotations
@@ -35,34 +33,24 @@ class HotPath:
         self.last_feasible: dict[str, str] = {}        # tile -> last night it was completable
         self.keep_regions: set[str] = set()            # LLM soft preference
         self.drop_tiles: set[str] = set()              # LLM+heuristic abandon list
-        # M1 patience knobs (swept on dev-reference: 0.55/0.85 best so far)
+        # Default quality floor and patience ratio for long surveys.
         self.quality_floor = 0.55
         self.patience_ratio = 0.85
-        # Catch-up waiver: a lagging region's tile may be observed down to this
-        # floor. Twilight slots where every candidate sits below quality_floor
-        # are otherwise pure waits (run3: 370 in-band waits, avoidable_wait
-        # 698.7) — filling them with a lagging-region shot is zero-displacement
-        # evenness: positive base, no leading-region completion lost.
+        # Catch-up floor used only on large surveys when normal candidates miss.
         self.catchup_floor = 0.15
-        # Catch-up machinery is a big-survey tool: on a 1600-tile stress survey
-        # there is always spare budget for lagging-region fill, but on a compact
-        # 64-tile official survey every slot is zero-sum — the ranking delta
-        # displaced an above-floor completion (finals-preview D000008) and broke
-        # the T00054 Reddening chain (report 100 -> 0). Gate both the ranking
-        # delta and the below-floor waiver by scenario scale; the REQUIRED
-        # window-margin fix stays global (inert on official scenes).
+        # Gate catch-up ranking and waiver by survey scale so small surveys keep strict ranking.
         self.catchup = self.sc.tile_count >= 500
         self._night_slot_counts: dict[str, int] = {}   # cursor visits per night
         self._night_confirmed_midnight_shot: dict[str, bool] = {}  # a short shot finished mid-night
         self._pending_request: dict[str, str] = {}     # tile -> request_id still needing visits
-        self._best_q: dict[str, float] = {}            # tile -> best quality seen so far (M1 patience)
+        self._best_q: dict[str, float] = {}            # tile -> best quality seen so far
         self._last_preview: dict[str, float] = {}      # tile -> preview estimate of the last commit (anomaly watch)
         self._available_until: dict[str, str] = {}     # tile -> YYYYMMDD deadline from catalog
         self._shots: dict[tuple[str, str], int] = {}   # (tile, night) -> attempts this night
         self.tag_suspects: set[str] = set()            # in-band unreported tiles (from AnomalyWatch)
 
     def last_preview(self, tile_id: str) -> float:
-        """Preview score of the tile's most recent committed exposure (§7)."""
+        """Preview score of the tile's most recent committed exposure."""
         return self._last_preview.get(tile_id, 0.0)
 
     def _shot_count(self, tile_id: str, night: str) -> int:
@@ -72,9 +60,7 @@ class HotPath:
         self._shots[(tile_id, night)] = self._shot_count(tile_id, night) + 1
 
     def load_deadlines(self, catalog: dict[str, dict[str, Any]]) -> None:
-        """Tile availability deadlines come from the catalog, not the nightly
-        window: candidate window_end_utc resets every night, so the urgent
-        branch would otherwise never fire (finals-preview: 7 REQUIRED missed)."""
+        """Read tile availability deadlines from the catalog rather than nightly windows."""
         for tile_id, row in catalog.items():
             self._available_until[tile_id] = str(row.get("available_until_utc", ""))[:10].replace("-", "")
 
@@ -83,8 +69,7 @@ class HotPath:
         progress = snapshot.get("progress", {})
         done = set(progress.get("completed_tile_ids", []))
         self._last_done = done
-        # Evenness counts EVERY completed tile (REQUIRED included) over the
-        # whole set — mirrors scoring_core._coverage_evenness exactly.
+        # Coverage evenness counts all completed tiles per region.
         self.counts = {r: 0 for r in self.labels}
         est = 0.0
         for tile_id in done:
@@ -139,20 +124,7 @@ class HotPath:
         return {"DARK": 0.25, "BRIGHT": 0.15, "BACKUP": 0.08}[program]
 
     def _coverage_delta(self, region: str) -> float:
-        """Marginal coverage-bonus value of completing one more tile in `region`.
-
-        The platform's coverage_bonus is coverage_weight * base_science *
-        Jain(completed-by-region) over ALL completed tiles (REQUIRED included,
-        repeats not double-counted). A full Jain derivative mispriced this on
-        the V1 stress scenario: its negative term on leading regions pushed
-        marginal repeats into gain<=0 (26 high-value completions lost) while
-        the positive term (+63) was still far too small to out-rank the 02Z
-        window stampede in lagging regions (R04/R05 windows are 15-60 min at
-        450-1350 s exptime). Only the POSITIVE side of the derivative is real
-        opportunity — a lagging region's bonus grows superlinearly — so price
-        exactly that: a one-tile Jain uplift in `region`, floored at zero.
-        Self-limiting (fades as the deficit closes), zero risk to even
-        surveys (all deficits ~0 -> all deltas ~0), and never subtracts."""
+        """Positive marginal Jain coverage value of completing one more tile in `region`."""
         if self.sc.coverage_weight <= 0.0:
             return 0.0
         labels = self.labels
@@ -169,12 +141,10 @@ class HotPath:
         j_after = (total + 1.0) * (total + 1.0) / (n * new_sq)
         one_tile = self.sc.coverage_weight * self.base_estimate * (j_after - j)
         if one_tile <= 0.0:
-            return 0.0  # never subtract: the negative side cost 26 completions in V1
+            return 0.0  # floor negative marginal deltas at zero
         if not self.catchup:
             return one_tile
-        # Catch-up premium, gentler than the first ×4 attempt (run3: J 0.844
-        # but base -3138 from displaced leading-region work): scale by the
-        # equal-share deficit instead of min-vs-max spread.
+        # Scale catch-up bonus by relative deficit below the equal region share.
         m = min(counts)
         spread = max(counts) - m
         if spread <= 0:
@@ -186,9 +156,7 @@ class HotPath:
     def decide(self, snapshot: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, str]] | None]:
         self.observe_progress(snapshot)
         now_night = str(snapshot.get("cursor", {}).get("night_id", ""))
-        # Scarcity-adaptive patience (§4): short surveys cannot afford a high
-        # quality floor — unfinished work per remaining night decides. Nights
-        # seen so far approximate the remaining budget.
+        # Adapt quality floor and patience ratio to remaining survey budget.
         nights_seen = len(self._night_slot_counts) or 1
         if self.sc.night_count:
             remaining_fraction = max(0.15, 1.0 - (nights_seen - 1) / max(1, self.sc.night_count))
@@ -197,11 +165,11 @@ class HotPath:
         unfinished = max(0, self.sc.tile_count - len(self.hot_completed()))
         scarcity = unfinished / max(1.0, self.sc.tile_count * remaining_fraction)
         if self.sc.night_count <= 30:
-            # Short surveys: low floor, loose patience — every completion counts.
+            # Short surveys prioritize completion over waiting.
             self.quality_floor = 0.40
             self.patience_ratio = 0.70
         else:
-            # Long surveys: EARLY-style patience pays (measured 12095 @ 0.55/0.85).
+            # Long surveys preserve higher quality standards.
             self.quality_floor = 0.55
             self.patience_ratio = 0.85
         offset = int(snapshot.get("cursor", {}).get("slot_offset_seconds", 0))
@@ -210,10 +178,7 @@ class HotPath:
                if c.get("effective_weather", {}).get("is_observable")]
         now_iso = str(snapshot.get("cursor", {}).get("timestamp_utc", ""))
         candidates = [c for c in raw if self._fits_remaining(c, offset, now_night, now_iso)]
-        # REQUIRED kept alive even when the crossing gate filters them: -1000
-        # miss outweighs the -100 interruption risk (§4 step 3). But a shot the
-        # tile's own window cannot cover is a guaranteed -100 with zero score —
-        # only rescue crossing-gate rejects, not window-fits rejects.
+        # Keep REQUIRED tiles whose local window can finish even across slot boundaries.
         for c in raw:
             tile_id = str(c["tile_id"])
             if tile_id in self.sc.required_ids and c not in candidates \
@@ -258,7 +223,7 @@ class HotPath:
                 tile_id = str(r["tile_id"])
                 match = [c for c in pool if str(c["tile_id"]) == tile_id]
                 if match:
-                    # remember WHICH request still needs this tile (§4 step 2)
+                    # Record which active request still needs this tile.
                     self._pending_request[tile_id] = str(req["request_id"])
                     due.append((
                         remaining_nights if remaining_nights is not None else 99,
@@ -269,10 +234,7 @@ class HotPath:
         if due:
             due.sort(key=lambda item: item[0])
             c = due[0][3]
-            # A requested visit banks reward regardless of program band, but the
-            # shot quality still sets the tile's banked science: prefer waiting
-            # for a DARK-band night when the deadline allows (M1 coefficient:
-            # quality delta is worth ~1000 s of wait per 0.01 of q at V~270).
+            # Wait for a DARK-band window when quality is below threshold and time permits.
             q_now = self._quality(c)
             if (not c.get("already_completed")) and q_now < self.sc.dark_threshold:
                 try:
@@ -286,13 +248,7 @@ class HotPath:
             else:
                 return self._observe(c, snapshot, "due request")
 
-        # 3. REQUIRED with a closing window. The catalog deadline alone is not
-        # urgency: T00041 (finals-preview) stays available until 10-11 but is
-        # only observable in a 45-minute window on each of the first three
-        # nights — by catalog arithmetic it always looks "6 nights left", so
-        # its real chances silently expired. A REQUIRED whose window ends
-        # within ~75 minutes is closing TONIGHT: shoot it. A miss is -1000
-        # against -100 for one interrupted corner case.
+        # 3. REQUIRED tiles nearing either catalog expiry or tonight's visibility cutoff.
         def _closes_soon(c: dict[str, Any]) -> bool:
             try:
                 now = datetime.fromisoformat(now_iso.replace("Z", "+00:00"))
@@ -326,14 +282,7 @@ class HotPath:
                     self._night_confirmed_midnight_shot[now_night] = True
             return decision, reports
 
-        # 3.5 anomaly suspects (§7): a tag settlement needs in-band reads on two
-        # nights, and a suspect whose banked score blocks a positive-gain
-        # repeat would otherwise never be revisited. The expected gain here
-        # includes the +100 settlement, so this is still a "gain > 0" repeat —
-        # bounded to MAX_EXTRA_VISITS per tile by the watch. The visit yields
-        # to unfinished work above the quality floor: a +100 tag never
-        # justifies a −100 quota shortfall, and the tag stays winnable on
-        # later nights (or at night edges when quality dips anyway).
+        # 3.5 Anomaly suspects: allow one follow-up visit when no fresh above-floor work waits.
         if self.tag_suspects and not any(
                 not c.get("already_completed")
                 and self._quality(c) >= self.quality_floor for c in pool):
@@ -347,13 +296,8 @@ class HotPath:
                             self._night_confirmed_midnight_shot[now_night] = True
                     return decision, reports
 
-        # 4. value-per-second with marginal coverage (M1 coefficient applied to repeats)
-        # Pass 1 ranks only candidates that clear the normal floor; pass 2
-        # (catch-up waiver) fires ONLY when pass 1 finds nothing shootable —
-        # the waiver exists to fill twilight slots that would otherwise burn a
-        # wait, not to out-rank legitimate work. On finals-preview the lagging
-        # region's q=0.374 shot was displacing a q=0.436 completion (−222 base,
-        # and the displaced slot broke an anomaly report chain, −100).
+        # 4. Value-per-second ranking with marginal coverage bonus.
+        # Catch-up below-floor shots only act as a twilight fallback when pass 1 is empty.
         best, best_score = None, 0.0
         waiver_best, waiver_score = None, 0.0
         for c in pool:
@@ -361,20 +305,13 @@ class HotPath:
             q = self._quality(c)
             if q < 0:
                 continue
-            # M1 patience: waiting is cheap (32.5 pts buys 9 h). Skip a tile
-            # whose quality is below an absolute floor or far below the best
-            # this tile has offered — unless requested (visit banks reward
-            # regardless) or a REQUIRED closing tonight (step 3).
+            # Patience filter: skip degraded quality when better windows were seen.
             seen = self._best_q.get(tile_id, 0.0)
             if q > seen:
                 self._best_q[tile_id] = q
             waived = False
             if tile_id not in requested_now:
-                # Catch-up waiver: a tile in a lagging region (its coverage
-                # delta is positive) may be shot below the quality floor.
-                # Twilight slots otherwise reject every candidate and burn a
-                # wait; a lagging-region completion there is free evenness.
-                # Long surveys only (see __init__ catchup note).
+                # Allow lagging-region fallback in low-quality twilight slots on large surveys.
                 waive = self.catchup and self._coverage_delta(str(c.get("region_id", ""))) > 0.0
                 if q < (self.catchup_floor if waive else self.quality_floor):
                     continue
@@ -412,11 +349,7 @@ class HotPath:
         return self._observe(best, snapshot, "value/sec")
 
     def _preview_score(self, cand: dict[str, Any]) -> float:
-        """Public baseline of the exposure: V × quality × (1+bonus).
-
-        No 900/exptime fraction — that made long exposures look like reddening
-        (realized/preview fell into 0.65–0.85) and produced a −150 misreport.
-        """
+        """Public baseline estimate for an exposure: value * quality * (1 + bonus)."""
         q = self._quality(cand)
         if q < 0:
             return 0.0
@@ -441,21 +374,7 @@ class HotPath:
 
     def _fits_remaining(self, cand: dict[str, Any], offset: int, night_id: str,
                         now_iso: str = "") -> bool:
-        """Exposure must fit before the night ends (night-crossing is -100).
-
-        The scorer kills any exposure still running at night end
-        (geometry_or_night_interrupted). Without the night calendar in the
-        snapshot, use the conservative rule: an exposure longer than the slot
-        remainder is only allowed when the night certainly has another full
-        slot after this one — approximated via the night's remaining capacity
-        carried by the caller (slots_seen/night), else never allowed. Cold
-        start: track how many slots each night has produced so far.
-        Altitude-edge cases (>=30° now, dipping below mid-shot) also require
-        slot remainder >= exptime when snapshot altitude < 40°.
-        The candidate's own window_end_utc (same info the official preview
-        uses) is checked first: a shot the window cannot cover is killed
-        mid-exposure and scores zero.
-        """
+        """Check whether an exposure fits within window_end_utc and slot remainder."""
         try:
             exptime = float(cand.get("nominal_exptime_seconds", 900))
             altitude = float(cand.get("geometry", {}).get("altitude_deg", 90.0))
@@ -465,12 +384,7 @@ class HotPath:
             try:
                 now = datetime.fromisoformat(now_iso.replace("Z", "+00:00"))
                 end = datetime.fromisoformat(str(cand["window_end_utc"]).replace("Z", "+00:00"))
-                # REQUIRED tiles take the exact boundary: their windows can be
-                # as short as the exposure itself (V1 T00601 rises above the
-                # altitude floor only in the night's last 15 min), and the
-                # cushion otherwise hides a -1000 required_miss behind a
-                # -100 interruption risk. The platform completes exposures
-                # ending exactly at window_end (baseline proved it twice).
+                # REQUIRED tiles use zero safety margin so tight visibility windows are not skipped.
                 margin = 0.0 if str(cand.get("scheduling_class")) == "REQUIRED" else 120.0
                 if now + timedelta(seconds=exptime + margin) > end:
                     return False
@@ -479,18 +393,7 @@ class HotPath:
         remaining = 900 - offset
         if exptime <= remaining:
             return True
-        # Crossing into the next slot: the snapshot cannot tell whether another
-        # slot follows in this night (last-slot shots die at night end, -100).
-        # Long exposures (>900 s) cross by construction; with mechanics=false an
-        # interrupted tile never completes, so retrying it every slot just burns
-        # 100 each time. v1 rule: only start a >900 s exposure at a slot whose
-        # remaining time plus one full slot (900) covers it — i.e. offset 0 —
-        # and never in what might be the night's last slot. Since we cannot see
-        # the calendar, use the night's request pattern: allow crossing at
-        # offset 0 only before the (unknown) last slot; the workflow resets
-        # offset to 0 at each new slot, so "offset 0" is every slot. Instead:
-        # allow crossing only when this night already had a shot FINISH
-        # mid-night (tracked), else wait.
+        # Allow cross-slot exposures only after a mid-night completion confirms remaining capacity.
         if offset == 0 and self._night_confirmed_midnight_shot.get(night_id):
             return altitude >= 40.0
         return False

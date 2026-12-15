@@ -77,7 +77,7 @@ def run_loop(decide, log=None) -> None:
         try:
             outcome = decide(payload)
             decision, reports = outcome if isinstance(outcome, tuple) else (outcome, None)
-        except Exception as exc:  # never die mid-survey (C5)
+        except Exception as exc:  # safe fallback wait on unexpected error
             if log:
                 log(f"decide error: {type(exc).__name__}: {exc}")
             decision, reports = ({"action": "wait", "reason": "fallback wait"}, None)

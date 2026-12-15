@@ -1,9 +1,8 @@
 """Entry point: wire protocol layer to the deterministic hot path + LLM layer.
 
-The LLM planner (V3, spec §6) writes keep_regions / drop_tiles into the hot
-path; the deterministic ranking always remains the fallback (C5). Set
-MODEL_PROVIDER=deterministic (or leave OPENAI_BASE_URL unset) to run without
-the model.
+The LLM planner writes keep_regions / drop_tiles into the hot path, with the
+deterministic ranking as the fallback. Set MODEL_PROVIDER=deterministic (or
+leave OPENAI_BASE_URL unset) to run without the model.
 """
 
 from __future__ import annotations
@@ -36,7 +35,7 @@ class Agent:
         self.hot.load_deadlines(catalog)
         self.planner = Planner(scenario, catalog)
         client = LlmClient(log=log)
-        client.wallclock_budget = scenario.wallclock  # §11 guard anchor
+        client.wallclock_budget = scenario.wallclock  # global wall-clock limit
         self.llm = LlmPlanner(client, scenario, catalog, log=log)
         print(f"formal-agent: nights={scenario.night_count} slots={scenario.slot_count} "
               f"tiles={scenario.tile_count} mechanics={scenario.mechanics} "
@@ -55,8 +54,7 @@ class Agent:
             reports += self.watch.on_snapshot(payload)
             reports += self.watch.on_fault_status(payload.get("fault_status"))
             self.hot.tag_suspects = self.watch.suspects()
-        # LLM triggers ride publications, never slots: §6.1 on the night's
-        # first snapshot, §6.2 when a weekly revision lands.
+        # Run LLM updates only on night-open and weekly forecast messages:
         if self.llm is not None:
             try:
                 if payload.get("night_start"):
@@ -79,10 +77,8 @@ class Agent:
                 self.watch.record_commit(tile_id, self.hot.last_preview(tile_id),
                                          cold_wave=self.watch.under_cold_wave(payload))
         if llm_note:
-            # reason/decision_source carry the LLM trace for review (V3 pass
-            # criterion); appended after the suspect check above so the tag
-            # machinery sees the original reason prefix. The note stamps only
-            # the decision that consumed the trigger, not the whole night.
+            # Stamp only the decision that consumed the trigger, appended after
+            # the suspect prefix check above.
             decision["reason"] = f"{decision.get('reason', '')}|llm:{llm_note}"[:200]
             decision["decision_source"] = "llm-assisted"
         return decision, reports or None

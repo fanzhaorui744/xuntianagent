@@ -1,8 +1,4 @@
-"""Scenario fingerprinting and mode selection from the initialize publication.
-
-Nothing about the scenario is hardcoded: mechanics, coverage weight, quotas and
-sizes all come from the scoring contract the platform sends (§2 of the spec).
-"""
+"""Scenario parameters parsed dynamically from the initialize payload."""
 
 
 from __future__ import annotations

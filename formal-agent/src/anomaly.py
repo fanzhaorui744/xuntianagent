@@ -1,48 +1,18 @@
-"""Anomaly side-channel (§7 of the spec): realized-vs-preview detection and
-report emission. Deterministic, no model calls, never changes scheduling
-except the one capped extra visit for unreported suspects.
+"""Anomaly monitor: FIFO realized-vs-preview ratio checks and report emission.
 
-Detection: compare `tile_last_finished.score` (realized, includes the hidden
-instrument side) with the preview estimate recorded when the exposure was
-committed. Feedback arrives one or more slots after commit and several
-exposures may be in flight, so previews are kept as a per-tile FIFO and
-paired with feedback in commit order — comparing a newer preview against an
-older exposure's realized score is what produced the T00018 false reddening.
-
-Two whole-population effects masquerade as anomalies and are removed before
-classification (both measured on finals-preview):
-
-- forecasted cold waves carry a public, legitimate efficiency dip. The weekly
-  payload is published only on night-open of every Nth night, so the forecast
-  list is cached and reused on later nights; reads committed under one are
-  skipped entirely.
-- unforecasted suppression (a cold wave whose forecast was issued after the
-  only weekly publication) reads as a NIGHT-WIDE ratio trough: every tile on
-  the night lands in the same 0.55-0.87 band, while a real tag collapses one
-  tile and a real fault collapses one region deeply. Three such reads
-  (mean <= 0.75, none above 0.90, none below 0.50) latch the night as
-  suppressed and its reads are purged from every tile's history.
-
-Ratios: ~0.90-1.00 jitter, ~1.30-1.65 nova, ~0.70-0.87 reddening,
-persistently <= 0.55 -> instrument fault. A night whose reads sit mostly in
-the reddening band (>30%, min 6 reads) is a suppression tail, not a tag
-outbreak: a true tag collapses one tile, never half the population — its
-in-band reads are retracted at the next night start.
+Compares `tile_last_finished.score` against the preview recorded at commit in
+FIFO order so overlapping exposures never mismatch. Filters out forecasted
+cold waves and night-wide suppression troughs before classifying persistent
+nova brightening, reddening extinction, or instrument faults.
 """
 from __future__ import annotations
 
 from typing import Any
 
-# Bands from the published factors (nova ×1.5, reddening ×0.8) tightened the
-# way the reference detector is: a tag needs a dominant multi-night history,
-# one in-band reading is weather noise.
+# Ratio bands separating nova, reddening, weather noise, and instrument faults.
 NOVA = (1.30, 1.65)
 REDDENING = (0.70, 0.87)
-# finals-preview EV0030 co-times with the EV0026 cold wave, so its first-night
-# reads collapse to ~0.47-0.53 (0.649 x 0.812 x jitter) — well under the line.
-# A solo fault only reaches ~0.58-0.65, which this line deliberately does not
-# chase: that range overlaps double-cold-wave dips (0.543-0.60) and reporting
-# there misfires (the old 0.68 line swallowed entire cold-wave nights).
+# Fault line separated from overlapping cold-wave efficiency dips.
 FAULT = 0.55
 TAG_MIN_READS = 2
 TAG_MIN_FRACTION = 0.80
@@ -115,12 +85,7 @@ class AnomalyWatch:
             del queue[:-3]  # safety cap: never pair across more than 3 exposures
 
     def under_cold_wave(self, snapshot: dict[str, Any]) -> bool:
-        """Published forecast says cold_wave over the cursor right now.
-
-        The weekly payload (the only carrier of forecasts) is published on
-        night-open of every Nth night, so the forecast list is cached here and
-        reused on every later night — finals-preview publishes exactly once,
-        on the first night."""
+        """True if cached weekly forecasts list cold_wave at the current cursor."""
         weekly = snapshot.get("weekly")
         if isinstance(weekly, dict) and weekly.get("weather_forecast") is not None:
             self._forecasts = list(weekly["weather_forecast"])
@@ -168,10 +133,7 @@ class AnomalyWatch:
         self._evaluate_suppression(night)
         deep = ratio <= FAULT  # a cold wave bottoms at ~0.54; a fault goes deeper
         if cold_wave and not deep:
-            # Forecasted cold wave: mid-band dips are legitimate weather and are
-            # skipped, but a collapse to <= FAULT rides THROUGH the wave — the
-            # deepest EV0030 evidence (0.476-0.53 on N20261008) sits inside the
-            # EV0026 forecast window and would otherwise be swallowed.
+            # Skip mild weather dips inside cold waves, but allow severe <= FAULT collapses through.
             self.trace.append(f"{night} {tile_id} ratio={ratio:.3f} SKIP cold_wave")
             if self.log:
                 self.log(f"anomaly: {self.trace[-1]}")

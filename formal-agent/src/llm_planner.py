@@ -1,19 +1,12 @@
-"""LLM planner (§6.1 night planning, §6.2 weekly adaptation).
+"""LLM planner for night-open region priority and weekly forecast drops.
 
-Two real touchpoints, both triggered by publications the hot path cannot see:
+- Night planning fires on the first snapshot of each night (`night_start`):
+  returns {keep_regions: 1-3 regions, notes: one line} used as a soft
+  tie-breaker (x1.01) in candidate ranking.
+- Weekly planning fires when a weekly weather revision arrives: returns
+  {drop_tiles: [...]} routed through drop_tiles (REQUIRED tiles protected).
 
-- §6.1 fires on the first snapshot of each night (`night_start` present):
-  window summary + forecast summary + region counters + nights left -> JSON
-  {keep_regions: 1-3 regions, notes: one line}. keep_regions only breaks ties
-  in the step-4 ranking (x1.01 soft preference) — never a hard filter, so a
-  wrong call costs little.
-- §6.2 fires when a weekly publication arrives (every 7th night): forecast
-  diff + current drops + unfinished REQUIRED -> {drop_tiles: [...]}. Drops go
-  through the hot path's existing drop_tiles filter (REQUIRED never dropped).
-
-Schema-validated; on invalid output retry once, then fall back to the
-deterministic default (empty keep set, heuristic drops) for that trigger.
-Budget: ~1 call/night + ~1/7 nights ≈ 206 calls on a 180-night survey.
+Invalid or timed-out outputs retry once and otherwise fall back cleanly.
 """
 
 from __future__ import annotations
@@ -72,13 +65,13 @@ class LlmPlanner:
         self.keep_regions: set[str] = set()
         self.notes: str = ""
         self.drop_tiles: set[str] = set()
-        self.last_night_planned = ""  # one §6.1 call per night
-        self.last_week_planned = ""   # one §6.2 call per weekly publication
+        self.last_night_planned = ""  # one planning call per night
+        self.last_week_planned = ""   # one call per weekly revision
         self.pending_note = ""        # note for THIS decision only (trace), cleared on read
         self.accepted = 0             # model outputs that passed schema
         self.fallbacks = 0            # triggers where the model gave nothing
 
-    # ---------- §6.1 night planning ----------
+    # ---------- night planning ----------
 
     def night_payload(self, snapshot: dict[str, Any]) -> str:
         """Night-start prompt input, <= 4 KB: windows, forecasts, counters."""
@@ -149,7 +142,7 @@ class LlmPlanner:
         note = f"night {night_id}: {self.notes}"
         self.pending_note = f"{self.pending_note} + {note}" if self.pending_note else note
 
-    # ---------- §6.2 weekly adaptation ----------
+    # ---------- weekly adaptation ----------
 
     def week_payload(self, snapshot: dict[str, Any]) -> str:
         weekly = snapshot.get("weekly") or {}

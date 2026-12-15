@@ -1,13 +1,12 @@
-"""LLM access layer (§6.3): OpenAI-compatible chat via stdlib urllib.
+"""LLM access layer: OpenAI-compatible chat via stdlib urllib.
 
-- Endpoint/keys come from the platform-injected OPENAI_BASE_URL / OPENAI_API_KEY
-  (relay or encrypted store — both transparent to us).
-- Timeout 30 s, one retry, then give up: the deterministic hot path is always
-  the fallback (C5). No exception may escape this module.
-- Guards (§11): ≤400 calls per scenario, stop calling when wall-clock reserve
-  drops under 600 s, and a 4-consecutive-failure breaker for unstable relays.
-- MODEL_PROVIDER=deterministic (local dev) or a missing base URL disables the
-  network entirely and returns None — callers treat that as "no model".
+- Endpoint and API key come from OPENAI_BASE_URL / OPENAI_API_KEY.
+- Timeout 30 s with one retry; on error the deterministic hot path handles
+  the slot and no exception escapes this module.
+- Guards: at most 400 calls per scenario, pause below 600 s wall-clock
+  reserve, and a 4-failure circuit breaker.
+- MODEL_PROVIDER=deterministic or a missing base URL disables network calls
+  and returns None.
 """
 
 from __future__ import annotations
@@ -18,9 +17,9 @@ import time
 import urllib.error
 import urllib.request
 
-TIMEOUT_SECONDS = 30.0  # grok-4.7-class reasoning models often need 10-25 s
-WALLCLOCK_RESERVE = 600.0  # §11: inside this reserve, run deterministic only
-MAX_CONSECUTIVE_FAILURES = 4  # breaker: an unstable relay must not burn budget
+TIMEOUT_SECONDS = 30.0  # allow headroom for reasoning models
+WALLCLOCK_RESERVE = 600.0  # reserve under which deterministic fallback runs
+MAX_CONSECUTIVE_FAILURES = 4  # circuit breaker threshold
 
 
 class LlmClient:
@@ -42,16 +41,16 @@ class LlmClient:
         self._consecutive_failures = 0
 
     def remaining_seconds(self) -> float:
-        """Wall clock left, per spec §11 (budget from initialize)."""
+        """Remaining wall-clock budget from initialize."""
         return self.wallclock_budget - (time.monotonic() - self._started)
 
     def allow_call(self) -> bool:
-        if self.calls >= 400:  # V3 pass criterion: ≤400 calls per scenario
+        if self.calls >= 400:  # hard call cap per scenario
             if not self.disabled_by_budget and self.log:
                 self.log(f"llm: call budget (400) reached, model layer off")
             self.disabled_by_budget = True
             return False
-        if self.remaining_seconds() < WALLCLOCK_RESERVE:  # §11 guard
+        if self.remaining_seconds() < WALLCLOCK_RESERVE:  # reserve check
             if not self.disabled_by_clock and self.log:
                 self.log(f"llm: wall-clock reserve <{WALLCLOCK_RESERVE:.0f}s, "
                          "model layer off")
