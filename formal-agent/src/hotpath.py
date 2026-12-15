@@ -170,6 +170,8 @@ class HotPath:
         one_tile = self.sc.coverage_weight * self.base_estimate * (j_after - j)
         if one_tile <= 0.0:
             return 0.0  # never subtract: the negative side cost 26 completions in V1
+        if not self.catchup:
+            return one_tile
         # Catch-up premium, gentler than the first ×4 attempt (run3: J 0.844
         # but base -3138 from displaced leading-region work): scale by the
         # equal-share deficit instead of min-vs-max spread.
@@ -258,10 +260,15 @@ class HotPath:
                 if match:
                     # remember WHICH request still needs this tile (§4 step 2)
                     self._pending_request[tile_id] = str(req["request_id"])
-                    due.append((int(req.get("required_tile_count", 1)), tile_id, match[0]))
+                    due.append((
+                        remaining_nights if remaining_nights is not None else 99,
+                        int(req.get("required_tile_count", 1)),
+                        tile_id,
+                        match[0],
+                    ))
         if due:
             due.sort(key=lambda item: item[0])
-            c = due[0][2]
+            c = due[0][3]
             # A requested visit banks reward regardless of program band, but the
             # shot quality still sets the tile's banked science: prefer waiting
             # for a DARK-band night when the deadline allows (M1 coefficient:
@@ -383,7 +390,7 @@ class HotPath:
                 # an in-band unreported tile so the tag can span two nights.
                 if gain <= 0 and tile_id not in self.tag_suspects:
                     continue
-            if self.catchup:
+            if not c.get("already_completed"):
                 gain += self._coverage_delta(str(c.get("region_id", "")))
             if self.keep_regions and str(c.get("region_id", "")) in self.keep_regions:
                 gain *= 1.01  # soft tiebreak only
